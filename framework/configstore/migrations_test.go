@@ -2854,3 +2854,91 @@ func TestMigrationAddBudgetOverrideColumns(t *testing.T) {
 	require.NoError(t, migrationAddBudgetOverrideColumns(ctx, db, testMigrationLogger),
 		"re-running the migration should be idempotent")
 }
+
+func TestMigrationMergeReasoningTierIntoComplex(t *testing.T) {
+	db := setupTestDB(t)
+	require.NoError(t, db.AutoMigrate(&tables.TableRoutingRule{}, &tables.TableGovernanceConfig{}))
+
+	globalScope := "global"
+	rules := []tables.TableRoutingRule{
+		{
+			ID:            "rule-double-quoted",
+			Name:          "complexity-reasoning",
+			CelExpression: `complexity_tier == "REASONING"`,
+			Scope:         globalScope,
+		},
+		{
+			ID:            "rule-single-quoted-in-list",
+			Name:          "complexity-in-list",
+			CelExpression: `complexity_tier in ['REASONING', 'COMPLEX']`,
+			Scope:         globalScope,
+		},
+		{
+			ID:            "rule-unrelated-literal",
+			Name:          "header-mode-reasoning",
+			CelExpression: `headers["x-mode"] == "REASONING"`,
+			Scope:         globalScope,
+		},
+		{
+			ID:            "rule-no-reasoning",
+			Name:          "complexity-simple",
+			CelExpression: `complexity_tier == "SIMPLE"`,
+			Scope:         globalScope,
+		},
+	}
+	for i := range rules {
+		require.NoError(t, db.Create(&rules[i]).Error)
+	}
+
+	legacyConfigJSON := `{"tier_boundaries":{"simple_medium":0.15,"medium_complex":0.35,"complex_reasoning":0.6},` +
+		`"keywords":{"code_keywords":["api"],"reasoning_keywords":["tradeoffs"],"technical_keywords":["latency"],"simple_keywords":["hello"]}}`
+	require.NoError(t, db.Create(&tables.TableGovernanceConfig{
+		Key:   tables.ConfigComplexityAnalyzerConfigKey,
+		Value: legacyConfigJSON,
+	}).Error)
+
+	require.NoError(t, migrationMergeReasoningTierIntoComplex(context.Background(), db, testMigrationLogger))
+
+	assertRuleExpression := func(id, want string) {
+		t.Helper()
+		var rule tables.TableRoutingRule
+		require.NoError(t, db.First(&rule, "id = ?", id).Error)
+		assert.Equal(t, want, rule.CelExpression, "rule %s", id)
+	}
+	assertRuleExpression("rule-double-quoted", `complexity_tier == "COMPLEX"`)
+	assertRuleExpression("rule-single-quoted-in-list", `complexity_tier in ['COMPLEX', 'COMPLEX']`)
+	assertRuleExpression("rule-unrelated-literal", `headers["x-mode"] == "REASONING"`)
+	assertRuleExpression("rule-no-reasoning", `complexity_tier == "SIMPLE"`)
+
+	var configEntry tables.TableGovernanceConfig
+	require.NoError(t, db.First(&configEntry, "key = ?", tables.ConfigComplexityAnalyzerConfigKey).Error)
+	assert.NotContains(t, configEntry.Value, "complex_reasoning")
+	decoded, err := DecodeComplexityAnalyzerConfig([]byte(configEntry.Value))
+	require.NoError(t, err)
+	require.NotNil(t, decoded)
+	assert.Equal(t, ComplexityTierBoundaries{SimpleMedium: 0.15, MediumComplex: 0.35}, decoded.TierBoundaries)
+
+	// Re-running must be a no-op (the migrator records the migration ID).
+	require.NoError(t, migrationMergeReasoningTierIntoComplex(context.Background(), db, testMigrationLogger))
+	assertRuleExpression("rule-unrelated-literal", `headers["x-mode"] == "REASONING"`)
+}
+
+func TestMigrationMergeReasoningTierIntoComplex_UndecodableConfigLeftInPlace(t *testing.T) {
+	db := setupTestDB(t)
+	require.NoError(t, db.AutoMigrate(&tables.TableRoutingRule{}, &tables.TableGovernanceConfig{}))
+
+	// Legacy value that mentions complex_reasoning but fails validation (empty
+	// keyword lists): the migration must warn and leave the row untouched
+	// rather than fail.
+	badValue := `{"tier_boundaries":{"simple_medium":0.15,"medium_complex":0.35,"complex_reasoning":0.6},"keywords":{}}`
+	require.NoError(t, db.Create(&tables.TableGovernanceConfig{
+		Key:   tables.ConfigComplexityAnalyzerConfigKey,
+		Value: badValue,
+	}).Error)
+
+	require.NoError(t, migrationMergeReasoningTierIntoComplex(context.Background(), db, testMigrationLogger))
+
+	var configEntry tables.TableGovernanceConfig
+	require.NoError(t, db.First(&configEntry, "key = ?", tables.ConfigComplexityAnalyzerConfigKey).Error)
+	assert.Equal(t, badValue, configEntry.Value)
+}

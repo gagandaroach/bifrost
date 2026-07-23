@@ -455,6 +455,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_use_anthropic_endpoints_column"}, run: migrationAddUseAnthropicEndpointsColumn},
 	{IDs: []string{"add_bedrock_batch_role_arn_column"}, run: migrationAddBedrockBatchRoleARNColumn},
   {IDs: []string{"add_budget_override_columns"}, run: migrationAddBudgetOverrideColumns},
+	{IDs: []string{"merge_reasoning_tier_into_complex"}, run: migrationMergeReasoningTierIntoComplex},
 }
 
 // quoteSQLiteIdentifier quotes a SQLite identifier, escaping any double quotes.
@@ -10940,6 +10941,91 @@ func migrationAddBedrockBatchRoleARNColumn(ctx context.Context, db *gorm.DB, log
 	}})
 	if err := m.Migrate(); err != nil {
 		return fmt.Errorf("error while running db migration: %s", err.Error())
+	}
+	return nil
+}
+
+// migrationMergeReasoningTierIntoComplex migrates stored data for the merge of
+// the REASONING complexity tier into COMPLEX:
+//  1. Routing rules whose CEL expression references complexity_tier get their
+//     quoted "REASONING" literals rewritten to "COMPLEX" so they keep matching.
+//     Rules that mention REASONING without referencing complexity_tier are left
+//     untouched (the literal belongs to some other predicate).
+//  2. The persisted analyzer config row is re-encoded so the removed
+//     complex_reasoning boundary is dropped from stored JSON.
+//
+// Historical log rows are intentionally not rewritten: they record what the
+// router actually decided under the 4-tier scheme.
+func migrationMergeReasoningTierIntoComplex(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "merge_reasoning_tier_into_complex"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+
+			var rules []tables.TableRoutingRule
+			if err := tx.
+				Where("cel_expression LIKE ?", "%complexity_tier%").
+				Where("cel_expression LIKE ? OR cel_expression LIKE ?", `%"REASONING"%`, `%'REASONING'%`).
+				Find(&rules).Error; err != nil {
+				return fmt.Errorf("failed to load routing rules referencing the REASONING tier: %w", err)
+			}
+			for i := range rules {
+				rule := &rules[i]
+				rewritten := strings.ReplaceAll(rule.CelExpression, `"REASONING"`, `"COMPLEX"`)
+				rewritten = strings.ReplaceAll(rewritten, `'REASONING'`, `'COMPLEX'`)
+				if rewritten == rule.CelExpression {
+					continue
+				}
+				if err := tx.Model(&tables.TableRoutingRule{}).
+					Where("id = ?", rule.ID).
+					Update("cel_expression", rewritten).Error; err != nil {
+					return fmt.Errorf("failed to rewrite routing rule %s (%s): %w", rule.ID, rule.Name, err)
+				}
+				logger.Info("[configstore] %s: rewrote routing rule %s (%s): %q -> %q",
+					migrationName, rule.ID, rule.Name, rule.CelExpression, rewritten)
+			}
+
+			var configEntry tables.TableGovernanceConfig
+			err := tx.First(&configEntry, "key = ?", tables.ConfigComplexityAnalyzerConfigKey).Error
+			if err != nil {
+				if err == gorm.ErrRecordNotFound {
+					return nil
+				}
+				return fmt.Errorf("failed to load complexity analyzer config row: %w", err)
+			}
+			if !strings.Contains(configEntry.Value, "complex_reasoning") {
+				return nil
+			}
+			decoded, err := DecodeComplexityAnalyzerConfig([]byte(configEntry.Value))
+			if err != nil || decoded == nil {
+				// The load path tolerates legacy JSON; leave the row for it rather
+				// than failing the whole migration on an undecodable value.
+				logger.Warn("[configstore] %s: could not normalize stored analyzer config, leaving as is: %v", migrationName, err)
+				return nil
+			}
+			raw, err := encodeComplexityAnalyzerConfig(*decoded)
+			if err != nil {
+				return fmt.Errorf("failed to re-encode analyzer config: %w", err)
+			}
+			if err := tx.Model(&tables.TableGovernanceConfig{}).
+				Where("key = ?", tables.ConfigComplexityAnalyzerConfigKey).
+				Update("value", string(raw)).Error; err != nil {
+				return fmt.Errorf("failed to update analyzer config row: %w", err)
+			}
+			logger.Info("[configstore] %s: dropped legacy complex_reasoning boundary from stored analyzer config", migrationName)
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			// Rollback is a no-op: COMPLEX is a valid tier before and after this
+			// migration, and the REASONING tier no longer exists to restore.
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %s", migrationName, err.Error())
 	}
 	return nil
 }

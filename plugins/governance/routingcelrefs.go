@@ -145,3 +145,117 @@ func addScopedCELIdentifiers(parent map[string]int, identifiers ...string) map[s
 	}
 	return scoped
 }
+
+// invalidComplexityTierLiterals walks a compiled routing expression and
+// collects string literals that the complexity_tier identifier is compared
+// against but that are not valid tier values. Rules comparing against a value
+// the analyzer never emits (a removed tier like "REASONING", or a case typo
+// like "complex") would otherwise compile fine and silently never match.
+//
+// Only direct comparisons against string constants are checked: equality and
+// inequality operands, and membership lists (complexity_tier in [...]).
+// Dynamic comparisons (against headers, variables, etc.) are left alone.
+func invalidComplexityTierLiterals(ast *cel.Ast, validTiers map[string]struct{}) []string {
+	if ast == nil || ast.NativeRep() == nil {
+		return nil
+	}
+	var invalid []string
+	seen := map[string]struct{}{}
+	collect := func(value string) {
+		if _, ok := validTiers[value]; ok {
+			return
+		}
+		if _, dup := seen[value]; dup {
+			return
+		}
+		seen[value] = struct{}{}
+		invalid = append(invalid, value)
+	}
+	walkComplexityTierComparisons(ast.NativeRep().Expr(), nil, collect)
+	return invalid
+}
+
+func walkComplexityTierComparisons(expr celast.Expr, scopedIdents map[string]int, collect func(string)) {
+	if expr == nil {
+		return
+	}
+
+	switch expr.Kind() {
+	case celast.CallKind:
+		call := expr.AsCall()
+		args := call.Args()
+		switch call.FunctionName() {
+		case "_==_", "_!=_":
+			if len(args) == 2 {
+				checkComplexityTierComparisonPair(args[0], args[1], scopedIdents, collect)
+				checkComplexityTierComparisonPair(args[1], args[0], scopedIdents, collect)
+			}
+		case "@in":
+			if len(args) == 2 && isComplexityTierIdent(args[0], scopedIdents) && args[1].Kind() == celast.ListKind {
+				for _, elem := range args[1].AsList().Elements() {
+					if value, ok := stringConstantValue(elem); ok {
+						collect(value)
+					}
+				}
+			}
+		}
+		walkComplexityTierComparisons(call.Target(), scopedIdents, collect)
+		for _, arg := range args {
+			walkComplexityTierComparisons(arg, scopedIdents, collect)
+		}
+	case celast.ComprehensionKind:
+		comp := expr.AsComprehension()
+		walkComplexityTierComparisons(comp.IterRange(), scopedIdents, collect)
+		scoped := addScopedCELIdentifiers(scopedIdents, comp.IterVar(), comp.IterVar2(), comp.AccuVar())
+		walkComplexityTierComparisons(comp.AccuInit(), scoped, collect)
+		walkComplexityTierComparisons(comp.LoopCondition(), scoped, collect)
+		walkComplexityTierComparisons(comp.LoopStep(), scoped, collect)
+		walkComplexityTierComparisons(comp.Result(), scoped, collect)
+	case celast.ListKind:
+		for _, elem := range expr.AsList().Elements() {
+			walkComplexityTierComparisons(elem, scopedIdents, collect)
+		}
+	case celast.MapKind:
+		for _, entry := range expr.AsMap().Entries() {
+			if entry.Kind() != celast.MapEntryKind {
+				continue
+			}
+			mapEntry := entry.AsMapEntry()
+			walkComplexityTierComparisons(mapEntry.Key(), scopedIdents, collect)
+			walkComplexityTierComparisons(mapEntry.Value(), scopedIdents, collect)
+		}
+	case celast.SelectKind:
+		walkComplexityTierComparisons(expr.AsSelect().Operand(), scopedIdents, collect)
+	case celast.StructKind:
+		for _, field := range expr.AsStruct().Fields() {
+			if field.Kind() != celast.StructFieldKind {
+				continue
+			}
+			walkComplexityTierComparisons(field.AsStructField().Value(), scopedIdents, collect)
+		}
+	}
+}
+
+func checkComplexityTierComparisonPair(identSide, valueSide celast.Expr, scopedIdents map[string]int, collect func(string)) {
+	if !isComplexityTierIdent(identSide, scopedIdents) {
+		return
+	}
+	if value, ok := stringConstantValue(valueSide); ok {
+		collect(value)
+	}
+}
+
+func isComplexityTierIdent(expr celast.Expr, scopedIdents map[string]int) bool {
+	return expr != nil &&
+		expr.Kind() == celast.IdentKind &&
+		expr.AsIdent() == "complexity_tier" &&
+		scopedIdents["complexity_tier"] == 0
+}
+
+func stringConstantValue(expr celast.Expr) (string, bool) {
+	if expr == nil || expr.Kind() != celast.LiteralKind {
+		return "", false
+	}
+	value, ok := expr.AsLiteral().Value().(string)
+	return value, ok
+}

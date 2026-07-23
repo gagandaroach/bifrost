@@ -27,7 +27,7 @@ func TestCELExpressionReferencesComplexityTierIdentifierOnly(t *testing.T) {
 		},
 		{
 			name:       "identifier in in-list",
-			expression: `complexity_tier in ["COMPLEX", "REASONING"]`,
+			expression: `complexity_tier in ["MEDIUM", "COMPLEX"]`,
 			expected:   true,
 		},
 		{
@@ -100,10 +100,10 @@ func TestCELComplexityTierVariable(t *testing.T) {
 			expected: true,
 		},
 		{
-			name:       "tier equals REASONING",
-			expression: `complexity_tier == "REASONING"`,
+			name:       "tier equals MEDIUM",
+			expression: `complexity_tier == "MEDIUM"`,
 			variables: map[string]interface{}{
-				"complexity_tier": "REASONING",
+				"complexity_tier": "MEDIUM",
 			},
 			expected: true,
 		},
@@ -125,7 +125,7 @@ func TestCELComplexityTierVariable(t *testing.T) {
 		},
 		{
 			name:       "tier in list",
-			expression: `complexity_tier in ["COMPLEX", "REASONING"]`,
+			expression: `complexity_tier in ["MEDIUM", "COMPLEX"]`,
 			variables: map[string]interface{}{
 				"complexity_tier": "COMPLEX",
 			},
@@ -381,5 +381,40 @@ func complexityRoutingRule(id string, expression string) *configstoreTables.Tabl
 		Targets: []configstoreTables.TableRoutingTarget{
 			{Provider: &provider, Model: &model, Weight: 1.0},
 		},
+	}
+}
+
+func TestValidateRoutingCELExpression_ComplexityTierLiterals(t *testing.T) {
+	tests := []struct {
+		name       string
+		expression string
+		wantErr    string
+	}{
+		{"valid equality", `complexity_tier == "COMPLEX"`, ""},
+		{"valid inequality", `complexity_tier != "SIMPLE"`, ""},
+		{"valid in list", `complexity_tier in ["SIMPLE", "MEDIUM"]`, ""},
+		{"removed tier", `complexity_tier == "REASONING"`, "REASONING"},
+		{"removed tier reversed operands", `"REASONING" == complexity_tier`, "REASONING"},
+		{"removed tier in list", `complexity_tier in ["COMPLEX", "REASONING"]`, "REASONING"},
+		{"case typo", `complexity_tier == "complex"`, "complex"},
+		{"typo in negated membership", `!(complexity_tier in ["Simple", "MEDIUM"])`, "Simple"},
+		{"unrelated literal untouched", `headers["x-mode"] == "REASONING"`, ""},
+		{"string literal not identifier", `model == "complexity_tier"`, ""},
+		{"dynamic comparison untouched", `complexity_tier == model`, ""},
+		{"combined valid and invalid", `model == "gpt-4o" && complexity_tier == "HARD"`, "HARD"},
+		{"empty expression", ``, ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateRoutingCELExpression(tt.expression)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+			assert.Contains(t, err.Error(), "valid tiers")
+		})
 	}
 }
