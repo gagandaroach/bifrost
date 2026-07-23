@@ -921,14 +921,94 @@ func applyMatViewFiltersOnly(q *gorm.DB, f SearchFilters) *gorm.DB {
 
 // getCountFromMatView returns the total number of logs matching the filters
 // by summing pre-aggregated counts from mv_logs_hourly.
+//
+// For time-bounded windows the count is hybrid: mv_logs_hourly rows are hourly
+// buckets, so predicates on `hour` alone round the window out to full hours and
+// count logs the (exact-range, raw-table) row list can never page to — the
+// pagination total then disagrees with the visible rows. Instead, only buckets
+// fully contained in [StartTime, EndTime] are summed from the matview, and the
+// partial boundary buckets (at most one on each side) are counted from the raw
+// logs table, where a timestamp-indexed scan over ≤2 hours of rows is cheap.
+// The raw tail also sidesteps matview refresh lag at the newest edge of the
+// window. The boundary count is restricted to the matview's terminal statuses
+// when no status filter is present so both halves count the same population.
+//
+// All bucket-grid arithmetic happens in SQL, never in Go: date_trunc('hour',
+// timestamptz) truncates in the session's TimeZone, so on servers with a
+// fractional-hour offset (e.g. Asia/Kolkata, +05:30) buckets land on :30 UTC
+// boundaries and a Go-side time.Truncate(time.Hour) would misalign with the
+// grid, double-counting rows where the interior and slivers overlap.
 func (s *RDBLogStore) getCountFromMatView(ctx context.Context, filters SearchFilters) (int64, error) {
-	var total int64
+	if filters.StartTime == nil || filters.EndTime == nil {
+		var total int64
+		q := s.ScopedDB(ctx).Table("mv_logs_hourly")
+		q = s.applyMatViewFilters(q, filters)
+		if err := q.Select("COALESCE(SUM(count), 0)").Row().Scan(&total); err != nil {
+			return 0, err
+		}
+		return total, nil
+	}
+
+	start, end := *filters.StartTime, *filters.EndTime
+
+	// Time predicates are applied explicitly below; strip them from the copies
+	// so the filter helpers only contribute the dimension predicates.
+	dimFilters := filters
+	dimFilters.StartTime, dimFilters.EndTime = nil, nil
+
+	if end.Sub(start) < 2*time.Hour {
+		// Degenerate short window (never matview-eligible via
+		// canUseMatViewForFreshAggregate, but guard anyway): the boundary
+		// slivers below would overlap, so count the whole range raw.
+		return s.countRawTerminal(ctx, dimFilters, "timestamp >= ? AND timestamp <= ?", start, end)
+	}
+
+	// Interior: buckets fully contained in [start, end]. `hour >= start`
+	// admits a bucket only when its start lies at-or-after start (ceil
+	// semantics on the server's own grid); `hour < date_trunc(end)` excludes
+	// the partial bucket containing end (and, when end sits exactly on the
+	// grid, the untouched bucket that begins at end).
+	var interior int64
 	q := s.ScopedDB(ctx).Table("mv_logs_hourly")
-	q = s.applyMatViewFilters(q, filters)
-	if err := q.Select("COALESCE(SUM(count), 0)").Row().Scan(&total); err != nil {
+	q = s.applyMatViewFilters(q, dimFilters)
+	q = q.Where("hour >= ? AND hour < date_trunc('hour', ?::timestamptz)", start, end)
+	if err := q.Select("COALESCE(SUM(count), 0)").Row().Scan(&interior); err != nil {
 		return 0, err
 	}
-	return total, nil
+
+	// Boundary slivers, counted raw. Head: rows at-or-after start whose bucket
+	// began before start (the partial start bucket the interior excluded).
+	// Tail: rows at-or-before end whose bucket is the one containing end (or
+	// starting at it). Each per-row date_trunc only runs inside a ≤1h
+	// timestamp-indexed range, and the two ranges cannot overlap because the
+	// window is ≥2h.
+	boundary, err := s.countRawTerminal(ctx, dimFilters,
+		`(timestamp >= ? AND timestamp < ? AND date_trunc('hour', timestamp) < ?::timestamptz)
+		 OR (timestamp > ? AND timestamp <= ? AND date_trunc('hour', timestamp) >= date_trunc('hour', ?::timestamptz))`,
+		start, start.Add(time.Hour), start,
+		end.Add(-time.Hour), end, end)
+	if err != nil {
+		return 0, err
+	}
+	return interior + boundary, nil
+}
+
+// countRawTerminal counts raw logs rows matching the dimension filters plus an
+// explicit time predicate, restricted to terminal statuses when the filters do
+// not already pin status — mirroring mv_logs_hourly's WHERE clause so hybrid
+// counts sum a consistent population across the matview and raw halves.
+func (s *RDBLogStore) countRawTerminal(ctx context.Context, dimFilters SearchFilters, timePredicate string, timeArgs ...any) (int64, error) {
+	var count int64
+	q := s.ScopedDB(ctx).Model(&Log{})
+	q = s.applyFilters(q, dimFilters)
+	q = q.Where(timePredicate, timeArgs...)
+	if len(dimFilters.Status) == 0 {
+		q = q.Where("status IN ?", terminalLogStatuses)
+	}
+	if err := q.Count(&count).Error; err != nil {
+		return 0, err
+	}
+	return count, nil
 }
 
 // getStatsFromMatView computes dashboard statistics (total requests, success
