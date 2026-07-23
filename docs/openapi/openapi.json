@@ -54041,6 +54041,22 @@
             }
           },
           {
+            "name": "complexity_tiers",
+            "in": "query",
+            "description": "Comma-separated list of routing complexity tiers to filter by (SIMPLE, MEDIUM, COMPLEX)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "routing_mechanisms",
+            "in": "query",
+            "description": "Comma-separated list of complexity classification mechanisms to filter by (lexical, skipped)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "start_time",
             "in": "query",
             "description": "Start time filter (RFC3339 format)",
@@ -54621,6 +54637,22 @@
             }
           },
           {
+            "name": "complexity_tiers",
+            "in": "query",
+            "description": "Comma-separated list of routing complexity tiers to filter by (SIMPLE, MEDIUM, COMPLEX)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "routing_mechanisms",
+            "in": "query",
+            "description": "Comma-separated list of complexity classification mechanisms to filter by (lexical, skipped)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "start_time",
             "in": "query",
             "description": "Start time filter (RFC3339 format)",
@@ -54941,6 +54973,22 @@
             "name": "stop_reasons",
             "in": "query",
             "description": "Comma-separated list of stop reasons to filter by",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "complexity_tiers",
+            "in": "query",
+            "description": "Comma-separated list of routing complexity tiers to filter by (SIMPLE, MEDIUM, COMPLEX)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "routing_mechanisms",
+            "in": "query",
+            "description": "Comma-separated list of complexity classification mechanisms to filter by (lexical, skipped)",
             "schema": {
               "type": "string"
             }
@@ -82575,6 +82623,26 @@
           "routing_rule_name": {
             "type": "string",
             "nullable": true
+          },
+          "complexity_tier": {
+            "type": "string",
+            "nullable": true,
+            "enum": [
+              "SIMPLE",
+              "MEDIUM",
+              "COMPLEX"
+            ],
+            "description": "Complexity tier used for routing; null when no routing rule referenced complexity_tier"
+          },
+          "routing_mechanism": {
+            "type": "string",
+            "nullable": true,
+            "description": "How the complexity tier was classified (lexical, or skipped when classification was demanded but produced no tier)"
+          },
+          "complexity_score": {
+            "type": "number",
+            "nullable": true,
+            "description": "Raw complexity score behind the tier"
           },
           "stream": {
             "type": "boolean"
