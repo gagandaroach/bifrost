@@ -24,6 +24,16 @@ export type KeywordListKey = keyof EditableKeywordConfig;
 
 export const COMPLEXITY_TIER_VALUES = ["SIMPLE", "MEDIUM", "COMPLEX"] as const;
 
+// Mirrors the routing_mechanism values recorded by the gateway (plugins/governance/complexity).
+// "skipped" means classification was demanded by a routing rule but produced no tier.
+// Future classifiers add their values here (e.g. "semantic", "llm").
+export const ROUTING_MECHANISM_VALUES = ["lexical", "skipped"] as const;
+
+export const ROUTING_MECHANISM_LABELS: Record<string, string> = {
+	lexical: "Lexical",
+	skipped: "Skipped",
+};
+
 export const KEYWORD_LIST_DEFINITIONS: Array<{
 	key: KeywordListKey;
 	label: string;
